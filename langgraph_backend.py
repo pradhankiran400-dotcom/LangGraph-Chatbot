@@ -6,21 +6,36 @@ import threading
 from typing import Annotated, TypedDict
 
 from dotenv import load_dotenv
-from langchain_core.messages import BaseMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
+from langchain_core.runnables import RunnableConfig
 from langchain_groq import ChatGroq
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
 
 
 # --- Environment & Model Setup ---
 
 load_dotenv()
 
+
+def get_groq_api_key() -> str | None:
+    api_key = os.environ.get("GROQ_API_KEY")
+    if api_key:
+        return api_key
+    try:
+        import streamlit as st
+        return st.secrets.get("GROQ_API_KEY")
+    except Exception:
+        return None
+
+
 model = ChatGroq(
     model="openai/gpt-oss-20b",
     temperature=0,
-    api_key=os.environ.get("GROQ_API_KEY"),
+    api_key=get_groq_api_key(),
     max_tokens=1024,
 )
 
@@ -31,20 +46,10 @@ class ChatState(TypedDict):
     message: Annotated[list[BaseMessage], add_messages]
 
 
-# --- Graph Nodes ---
-
-def chat_node(state: ChatState):
-    messages = state['message']
-    response = model.invoke(messages)
-    return {
-        'message': [response],
-    }
-
-
 # --- Database & Checkpointer Setup ---
 
 conn = sqlite3.connect(
-    database='chatbot_state.db',
+    database='chatbot.db',
     check_same_thread=False,
 )
 db_lock = threading.Lock()
@@ -69,11 +74,67 @@ with db_lock:
         )
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS qa_cache (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            question TEXT NOT NULL,
+            answer TEXT NOT NULL
+        )
+        """
+    )
     # Migrate existing chat_titles table if username column is missing
     columns = [row[1] for row in conn.execute("PRAGMA table_info(chat_titles)").fetchall()]
     if 'username' not in columns:
         conn.execute("ALTER TABLE chat_titles ADD COLUMN username TEXT")
     conn.commit()
+
+
+# --- Cross-Thread History & Graph Nodes ---
+
+def get_cross_thread_history(current_thread_id: str | None, limit: int = 10) -> str:
+    seen_threads = set()
+    history_lines = []
+
+    for checkpoint in checkpointer.list(None):
+        tid = checkpoint.config.get("configurable", {}).get("thread_id")
+        if not tid or tid == current_thread_id or tid in seen_threads:
+            continue
+
+        seen_threads.add(tid)
+        msgs = checkpoint.checkpoint.get("channel_values", {}).get("message", [])
+        for msg in msgs[-4:]:
+            if isinstance(msg, HumanMessage):
+                history_lines.append(f"User: {msg.content}")
+            elif isinstance(msg, AIMessage):
+                history_lines.append(f"Assistant: {msg.content}")
+
+        if len(history_lines) >= limit:
+            break
+
+    return "\n".join(history_lines[-limit:])
+
+
+def chat_node(state: ChatState, config: RunnableConfig):
+    current_thread_id = config.get("configurable", {}).get("thread_id")
+    messages = list(state['message'])
+
+    # Prepend recent messages from other threads as a SystemMessage
+    cross_history = get_cross_thread_history(current_thread_id)
+    if cross_history:
+        system_msg = SystemMessage(
+            content=(
+                "Here is recent conversation history from the user's other chat threads "
+                "for additional context:\n\n"
+                f"{cross_history}"
+            )
+        )
+        messages = [system_msg] + messages
+
+    response = model.invoke(messages)
+    return {
+        'message': [response],
+    }
 
 
 # --- Graph Construction ---
@@ -193,12 +254,58 @@ def retrieve_user_thread_titles(username: str) -> dict[str, str]:
     return {thread_id: title for thread_id, title in rows}
 
 
-def delete_thread(thread_id:str):
-    conn.execute("DELETE FROM chat_titles WHERE thread_id = ?", (thread_id,))
-    for table_name in ("checkpoints", "writes"):
-        try:
-            conn.execute(f"DELETE FROM {table_name} WHERE thread_id = ?", (thread_id,))
-        except sqlite3.OperationalError:
-            pass
+def delete_thread(thread_id: str):
+    with db_lock:
+        conn.execute("DELETE FROM chat_titles WHERE thread_id = ?", (thread_id,))
+        for table_name in ("checkpoints", "writes"):
+            try:
+                conn.execute(f"DELETE FROM {table_name} WHERE thread_id = ?", (thread_id,))
+            except sqlite3.OperationalError:
+                pass
+        conn.commit()
 
-    conn.commit()
+
+# --- QA Cache Helpers ---
+
+def get_cached_answer(question: str, threshold: float = 0.82) -> str | None:
+    clean_q = question.strip()
+    if not clean_q:
+        return None
+
+    with db_lock:
+        rows = conn.execute("SELECT question, answer FROM qa_cache").fetchall()
+
+    if not rows:
+        return None
+
+    # 1. Case-insensitive exact match
+    lower_q = clean_q.lower()
+    for cached_q, cached_a in rows:
+        if cached_q.strip().lower() == lower_q:
+            return cached_a
+
+    # 2. TF-IDF cosine similarity match
+    try:
+        questions = [row[0] for row in rows]
+        vectorizer = TfidfVectorizer().fit_transform([clean_q] + questions)
+        similarities = cosine_similarity(vectorizer[0:1], vectorizer[1:]).flatten()
+        best_idx = int(similarities.argmax())
+        if similarities[best_idx] >= threshold:
+            return rows[best_idx][1]
+    except ValueError:
+        return None
+
+    return None
+
+
+def save_qa_cache(question: str, answer: str):
+    clean_q = question.strip()
+    if not clean_q or not answer:
+        return
+
+    with db_lock:
+        conn.execute(
+            "INSERT INTO qa_cache (question, answer) VALUES (?, ?)",
+            (clean_q, answer),
+        )
+        conn.commit()

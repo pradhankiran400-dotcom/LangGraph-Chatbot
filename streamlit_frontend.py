@@ -5,11 +5,13 @@ from langchain_core.messages import AIMessage, HumanMessage
 from langgraph_backend import (
     chatbot,
     delete_thread,
+    get_cached_answer,
     login_user,
     model,
     register_user,
     retrieve_user_thread_titles,
     retrieve_user_threads,
+    save_qa_cache,
     save_thread_title,
 )
 
@@ -225,9 +227,22 @@ if user_input:
         st.markdown(user_input)
 
     config = {'configurable': {'thread_id': current_thread}}
+    cached_answer = get_cached_answer(user_input)
 
     with st.chat_message("assistant"):
-        ai_message = st.write_stream(ai_only_stream(user_input, config))
+        if cached_answer is not None:
+            st.markdown(cached_answer)
+            st.caption("Answered from cache")
+            ai_message = cached_answer
+
+            # Sync cached turn into LangGraph thread state without calling the LLM
+            chatbot.update_state(
+                config,
+                {'message': [HumanMessage(content=user_input), AIMessage(content=cached_answer)]},
+            )
+        else:
+            ai_message = st.write_stream(ai_only_stream(user_input, config))
+            save_qa_cache(user_input, ai_message)
 
     st.session_state['message_history'].append({
         'role': 'assistant',
