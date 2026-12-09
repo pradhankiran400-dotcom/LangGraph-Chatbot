@@ -130,15 +130,29 @@ def give_title_to_chat(thread_id, first_message):
     save_thread_title(thread_id, title, current_user)
 
 
-def ai_only_stream(user_input, config):
+def ai_only_stream(user_input, config, status_box, used_tools):
     stream = chatbot.stream(
         {'message': [HumanMessage(content=user_input)]},
         config=config,
         stream_mode='messages',
     )
     for chunk, metadata in stream:
-        if isinstance(chunk, AIMessage) and chunk.content:
-            yield chunk.content
+        if isinstance(chunk, ToolMessage):
+            tool_name = getattr(chunk, 'name', None) or 'tool'
+            if tool_name not in used_tools:
+                used_tools.append(tool_name)
+            status_box.update(label=f"Using tool: {tool_name}...", state="running")
+            status_box.write(f"**{tool_name}:** {chunk.content}")
+        elif isinstance(chunk, AIMessage):
+            tool_calls = getattr(chunk, 'tool_calls', None) or getattr(chunk, 'tool_call_chunks', None)
+            if tool_calls:
+                for tc in tool_calls:
+                    name = tc.get('name') if isinstance(tc, dict) else getattr(tc, 'name', None)
+                    if name and name not in used_tools:
+                        used_tools.append(name)
+                        status_box.update(label=f"Using tool: {name}...", state="running")
+            if chunk.content:
+                yield chunk.content
 
 def delete_chat(thread_id):
     delete_thread(thread_id)
@@ -230,6 +244,7 @@ if user_input:
 
     with st.chat_message("assistant"):
         if cached_answer is not None:
+            st.status("No tool used (answered from cache)", state="complete", expanded=False)
             st.markdown(cached_answer)
             st.caption("Answered from cache")
             ai_message = cached_answer
@@ -240,12 +255,25 @@ if user_input:
                 {'message': [HumanMessage(content=user_input), AIMessage(content=cached_answer)]},
             )
         else:
-            ai_message = st.write_stream(ai_only_stream(user_input, config))
+            status_box = st.status("Thinking...", expanded=False)
+            used_tools = []
+            ai_message = st.write_stream(
+                ai_only_stream(user_input, config, status_box, used_tools)
+            )
 
-            # Skip caching live tool responses (e.g. weather) so they stay fresh
-            state_msgs = chatbot.get_state(config).values.get('message', [])
-            used_tool = len(state_msgs) >= 2 and isinstance(state_msgs[-2], ToolMessage)
-            if not used_tool:
+            if used_tools:
+                status_box.update(
+                    label=f"Tool used: {', '.join(used_tools)}",
+                    state="complete",
+                    expanded=False,
+                )
+            else:
+                status_box.update(
+                    label="No tool used",
+                    state="complete",
+                    expanded=False,
+                )
+                # Only cache direct answers (skip live tool responses like weather)
                 save_qa_cache(user_input, ai_message)
 
     st.session_state['message_history'].append({
