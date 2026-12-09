@@ -4,13 +4,16 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from langgraph_backend import (
     chatbot,
+    clear_thread_documents,
     delete_thread,
     get_cached_answer,
+    get_thread_documents,
     login_user,
     model,
     register_user,
     retrieve_user_thread_titles,
     retrieve_user_threads,
+    save_document_chunks,
     save_qa_cache,
     save_thread_title,
 )
@@ -197,6 +200,32 @@ with col1:
 with col2:
     if st.button('Logout', use_container_width=True):
         logout_user()
+
+st.sidebar.header('Knowledge Base (RAG)')
+
+uploaded_file = st.sidebar.file_uploader(
+    "Upload Files",
+    type=["pdf", "txt", "md"],
+)
+
+if uploaded_file is not None:
+    if st.sidebar.button("Add Document", use_container_width=True):
+        count = save_document_chunks(
+            st.session_state['thread_id'],
+            uploaded_file.name,
+            uploaded_file.getvalue(),
+        )
+        if count > 0:
+            st.sidebar.success(f"Added {count} chunks from {uploaded_file.name}")
+        else:
+            st.sidebar.warning("Could not extract text from file.")
+
+attached_docs = get_thread_documents(st.session_state['thread_id'])
+if attached_docs:
+    st.sidebar.caption("Attached: " + ", ".join(attached_docs))
+    if st.sidebar.button("Clear Docs", use_container_width=True):
+        clear_thread_documents(st.session_state['thread_id'])
+        st.rerun()
 
 st.sidebar.header('My Conversations')
 

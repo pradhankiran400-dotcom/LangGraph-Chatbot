@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import io
 import os
 import sqlite3
 import threading
@@ -14,6 +15,7 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode, tools_condition
+from pypdf import PdfReader
 import requests
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
@@ -83,6 +85,16 @@ with db_lock:
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             question TEXT NOT NULL,
             answer TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS rag_chunks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            thread_id TEXT NOT NULL,
+            source TEXT NOT NULL,
+            content TEXT NOT NULL
         )
         """
     )
@@ -163,7 +175,94 @@ def get_weather(city: str) -> str:
         return f"Weather API request failed: {e}"
 
 
-tools = [get_weather]
+# --- RAG Helpers & Tool ---
+
+def chunk_text(text: str, chunk_size: int = 500, overlap: int = 100) -> list[str]:
+    text = text.strip()
+    if not text:
+        return []
+
+    chunks = []
+    start = 0
+    while start < len(text):
+        end = start + chunk_size
+        chunks.append(text[start:end].strip())
+        start += chunk_size - overlap
+    return [c for c in chunks if c]
+
+
+def extract_text_from_file(filename: str, file_bytes: bytes) -> str:
+    if filename.lower().endswith(".pdf"):
+        reader = PdfReader(io.BytesIO(file_bytes))
+        pages = [page.extract_text() or "" for page in reader.pages]
+        return "\n".join(pages)
+    return file_bytes.decode("utf-8", errors="ignore")
+
+
+def save_document_chunks(thread_id: str, filename: str, file_bytes: bytes) -> int:
+    text = extract_text_from_file(filename, file_bytes)
+    chunks = chunk_text(text)
+    if not chunks:
+        return 0
+
+    with db_lock:
+        for chunk in chunks:
+            conn.execute(
+                "INSERT INTO rag_chunks (thread_id, source, content) VALUES (?, ?, ?)",
+                (thread_id, filename, chunk),
+            )
+        conn.commit()
+    return len(chunks)
+
+
+def get_thread_documents(thread_id: str) -> list[str]:
+    with db_lock:
+        rows = conn.execute(
+            "SELECT DISTINCT source FROM rag_chunks WHERE thread_id = ?",
+            (thread_id,),
+        ).fetchall()
+    return [row[0] for row in rows]
+
+
+def clear_thread_documents(thread_id: str):
+    with db_lock:
+        conn.execute("DELETE FROM rag_chunks WHERE thread_id = ?", (thread_id,))
+        conn.commit()
+
+
+@tool
+def search_documents(query: str, config: RunnableConfig) -> str:
+    """Search uploaded documents in the current chat for relevant information."""
+    thread_id = config.get("configurable", {}).get("thread_id")
+    if not thread_id:
+        return "No active chat thread found."
+
+    with db_lock:
+        rows = conn.execute(
+            "SELECT source, content FROM rag_chunks WHERE thread_id = ?",
+            (thread_id,),
+        ).fetchall()
+
+    if not rows:
+        return "No documents have been uploaded to this chat yet."
+
+    chunks = [row[1] for row in rows]
+    try:
+        vectorizer = TfidfVectorizer().fit_transform([query] + chunks)
+        similarities = cosine_similarity(vectorizer[0:1], vectorizer[1:]).flatten()
+        top_indices = similarities.argsort()[::-1][:3]
+    except ValueError:
+        top_indices = range(min(3, len(rows)))
+
+    results = []
+    for idx in top_indices:
+        source, content = rows[int(idx)]
+        results.append(f"[{source}]\n{content}")
+
+    return "\n\n---\n\n".join(results)
+
+
+tools = [get_weather, search_documents]
 model_with_tools = model.bind_tools(tools)
 
 
@@ -342,6 +441,7 @@ def retrieve_user_thread_titles(username: str) -> dict[str, str]:
 def delete_thread(thread_id: str):
     with db_lock:
         conn.execute("DELETE FROM chat_titles WHERE thread_id = ?", (thread_id,))
+        conn.execute("DELETE FROM rag_chunks WHERE thread_id = ?", (thread_id,))
         for table_name in ("checkpoints", "writes"):
             try:
                 conn.execute(f"DELETE FROM {table_name} WHERE thread_id = ?", (thread_id,))
