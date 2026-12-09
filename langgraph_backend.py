@@ -230,12 +230,9 @@ def clear_thread_documents(thread_id: str):
         conn.commit()
 
 
-@tool
-def search_documents(query: str, config: RunnableConfig) -> str:
-    """Search uploaded documents in the current chat for relevant information."""
-    thread_id = config.get("configurable", {}).get("thread_id")
+def retrieve_relevant_chunks(thread_id: str, query: str, top_k: int = 4) -> str:
     if not thread_id:
-        return "No active chat thread found."
+        return ""
 
     with db_lock:
         rows = conn.execute(
@@ -244,15 +241,18 @@ def search_documents(query: str, config: RunnableConfig) -> str:
         ).fetchall()
 
     if not rows:
-        return "No documents have been uploaded to this chat yet."
+        return ""
 
     chunks = [row[1] for row in rows]
     try:
-        vectorizer = TfidfVectorizer().fit_transform([query] + chunks)
+        vectorizer = TfidfVectorizer(
+            analyzer="char_wb",
+            ngram_range=(3, 5),
+        ).fit_transform([query] + chunks)
         similarities = cosine_similarity(vectorizer[0:1], vectorizer[1:]).flatten()
-        top_indices = similarities.argsort()[::-1][:3]
+        top_indices = similarities.argsort()[::-1][:top_k]
     except ValueError:
-        top_indices = range(min(3, len(rows)))
+        top_indices = range(min(top_k, len(rows)))
 
     results = []
     for idx in top_indices:
@@ -260,6 +260,19 @@ def search_documents(query: str, config: RunnableConfig) -> str:
         results.append(f"[{source}]\n{content}")
 
     return "\n\n---\n\n".join(results)
+
+
+@tool
+def search_documents(query: str, config: RunnableConfig) -> str:
+    """Search uploaded documents in the current chat for relevant information."""
+    thread_id = config.get("configurable", {}).get("thread_id")
+    if not thread_id:
+        return "No active chat thread found."
+
+    results = retrieve_relevant_chunks(thread_id, query, top_k=4)
+    if not results:
+        return "No documents have been uploaded to this chat yet."
+    return results
 
 
 tools = [get_weather, search_documents]
@@ -294,18 +307,37 @@ def get_cross_thread_history(current_thread_id: str | None, limit: int = 10) -> 
 def chat_node(state: ChatState, config: RunnableConfig):
     current_thread_id = config.get("configurable", {}).get("thread_id")
     messages = list(state['message'])
+    system_parts = []
 
-    # Prepend recent messages from other threads as a SystemMessage
+    # Prepend recent messages from other threads for cross-thread context
     cross_history = get_cross_thread_history(current_thread_id)
     if cross_history:
-        system_msg = SystemMessage(
-            content=(
-                "Here is recent conversation history from the user's other chat threads "
-                "for additional context:\n\n"
-                f"{cross_history}"
-            )
+        system_parts.append(
+            "Here is recent conversation history from the user's other chat threads "
+            "for additional context:\n\n"
+            f"{cross_history}"
         )
-        messages = [system_msg] + messages
+
+    # Automatically include relevant chunks from uploaded RAG documents
+    attached_docs = get_thread_documents(current_thread_id) if current_thread_id else []
+    if attached_docs:
+        latest_query = ""
+        for msg in reversed(messages):
+            if isinstance(msg, HumanMessage):
+                latest_query = msg.content
+                break
+
+        doc_context = retrieve_relevant_chunks(current_thread_id, latest_query, top_k=4)
+        if doc_context:
+            system_parts.append(
+                f"The user has uploaded these documents to this chat: {', '.join(attached_docs)}.\n"
+                "Use the following relevant excerpts to answer the user's question "
+                "(and you may also call `search_documents` for more details):\n\n"
+                f"{doc_context}"
+            )
+
+    if system_parts:
+        messages = [SystemMessage(content="\n\n".join(system_parts))] + messages
 
     response = model_with_tools.invoke(messages)
     return {

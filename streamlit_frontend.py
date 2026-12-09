@@ -269,7 +269,8 @@ if user_input:
         st.markdown(user_input)
 
     config = {'configurable': {'thread_id': current_thread}}
-    cached_answer = get_cached_answer(user_input)
+    has_docs = bool(attached_docs)
+    cached_answer = None if has_docs else get_cached_answer(user_input)
 
     with st.chat_message("assistant"):
         if cached_answer is not None:
@@ -302,8 +303,9 @@ if user_input:
                     state="complete",
                     expanded=False,
                 )
-                # Only cache direct answers (skip live tool responses like weather)
-                save_qa_cache(user_input, ai_message)
+                # Only cache direct answers without attached docs or tool calls
+                if not has_docs:
+                    save_qa_cache(user_input, ai_message)
 
     st.session_state['message_history'].append({
         'role': 'assistant',
