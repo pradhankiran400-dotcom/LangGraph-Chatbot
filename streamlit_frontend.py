@@ -1,6 +1,6 @@
 import uuid
 import streamlit as st
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from langgraph_backend import (
     chatbot,
@@ -106,11 +106,10 @@ def load_conversation(thread_id):
 
     formatted = []
     for msg in messages:
-        role = 'user' if isinstance(msg, HumanMessage) else 'assistant'
-        formatted.append({
-            'role': role,
-            'content': msg.content,
-        })
+        if isinstance(msg, HumanMessage):
+            formatted.append({'role': 'user', 'content': msg.content})
+        elif isinstance(msg, AIMessage) and msg.content:
+            formatted.append({'role': 'assistant', 'content': msg.content})
     return formatted
 
 
@@ -138,7 +137,7 @@ def ai_only_stream(user_input, config):
         stream_mode='messages',
     )
     for chunk, metadata in stream:
-        if isinstance(chunk, AIMessage):
+        if isinstance(chunk, AIMessage) and chunk.content:
             yield chunk.content
 
 def delete_chat(thread_id):
@@ -242,7 +241,12 @@ if user_input:
             )
         else:
             ai_message = st.write_stream(ai_only_stream(user_input, config))
-            save_qa_cache(user_input, ai_message)
+
+            # Skip caching live tool responses (e.g. weather) so they stay fresh
+            state_msgs = chatbot.get_state(config).values.get('message', [])
+            used_tool = len(state_msgs) >= 2 and isinstance(state_msgs[-2], ToolMessage)
+            if not used_tool:
+                save_qa_cache(user_input, ai_message)
 
     st.session_state['message_history'].append({
         'role': 'assistant',

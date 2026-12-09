@@ -8,10 +8,13 @@ from typing import Annotated, TypedDict
 from dotenv import load_dotenv
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig
+from langchain_core.tools import tool
 from langchain_groq import ChatGroq
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
+from langgraph.prebuilt import ToolNode, tools_condition
+import requests
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
@@ -90,6 +93,80 @@ with db_lock:
     conn.commit()
 
 
+# --- Weather Tool ---
+
+WEATHER_CODES = {
+    0: "Clear sky",
+    1: "Mainly clear",
+    2: "Partly cloudy",
+    3: "Overcast",
+    45: "Fog",
+    48: "Depositing rime fog",
+    51: "Light drizzle",
+    53: "Moderate drizzle",
+    55: "Dense drizzle",
+    61: "Slight rain",
+    63: "Moderate rain",
+    65: "Heavy rain",
+    71: "Slight snow",
+    73: "Moderate snow",
+    75: "Heavy snow",
+    80: "Rain showers",
+    81: "Moderate rain showers",
+    82: "Violent rain showers",
+    95: "Thunderstorm",
+}
+
+
+@tool
+def get_weather(city: str) -> str:
+    """Get the current weather for a given city name."""
+    try:
+        geo_res = requests.get(
+            "https://geocoding-api.open-meteo.com/v1/search",
+            params={"name": city, "count": 1},
+            timeout=10,
+        )
+        geo_res.raise_for_status()
+        results = geo_res.json().get("results")
+        if not results:
+            return f"Could not find weather data for '{city}'."
+
+        place = results[0]
+        lat = place["latitude"]
+        lon = place["longitude"]
+        location_name = f"{place.get('name', city)}, {place.get('country', '')}".strip(", ")
+
+        weather_res = requests.get(
+            "https://api.open-meteo.com/v1/forecast",
+            params={
+                "latitude": lat,
+                "longitude": lon,
+                "current": "temperature_2m,relative_humidity_2m,apparent_temperature,wind_speed_10m,weather_code",
+            },
+            timeout=10,
+        )
+        weather_res.raise_for_status()
+        current = weather_res.json().get("current", {})
+
+        code = current.get("weather_code")
+        condition = WEATHER_CODES.get(code, "Unknown")
+
+        return (
+            f"Weather in {location_name}: {condition}, "
+            f"Temperature: {current.get('temperature_2m')}°C "
+            f"(feels like {current.get('apparent_temperature')}°C), "
+            f"Humidity: {current.get('relative_humidity_2m')}%, "
+            f"Wind: {current.get('wind_speed_10m')} km/h."
+        )
+    except requests.RequestException as e:
+        return f"Weather API request failed: {e}"
+
+
+tools = [get_weather]
+model_with_tools = model.bind_tools(tools)
+
+
 # --- Cross-Thread History & Graph Nodes ---
 
 def get_cross_thread_history(current_thread_id: str | None, limit: int = 10) -> str:
@@ -106,7 +183,7 @@ def get_cross_thread_history(current_thread_id: str | None, limit: int = 10) -> 
         for msg in msgs[-4:]:
             if isinstance(msg, HumanMessage):
                 history_lines.append(f"User: {msg.content}")
-            elif isinstance(msg, AIMessage):
+            elif isinstance(msg, AIMessage) and msg.content:
                 history_lines.append(f"Assistant: {msg.content}")
 
         if len(history_lines) >= limit:
@@ -131,19 +208,27 @@ def chat_node(state: ChatState, config: RunnableConfig):
         )
         messages = [system_msg] + messages
 
-    response = model.invoke(messages)
+    response = model_with_tools.invoke(messages)
     return {
         'message': [response],
     }
 
 
+def route_tools(state: ChatState):
+    return tools_condition(state, messages_key='message')
+
+
 # --- Graph Construction ---
 
 graph = StateGraph(ChatState)
+tool_node = ToolNode(tools, messages_key='message')
 
 graph.add_node('chat_node', chat_node)
+graph.add_node('tools', tool_node)
+
 graph.add_edge(START, 'chat_node')
-graph.add_edge('chat_node', END)
+graph.add_conditional_edges('chat_node', route_tools)
+graph.add_edge('tools', 'chat_node')
 
 chatbot = graph.compile(checkpointer=checkpointer)
 
