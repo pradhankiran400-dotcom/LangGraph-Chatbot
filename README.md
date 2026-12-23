@@ -31,13 +31,7 @@ A multi-user conversational AI chatbot built with **LangGraph**, **LangChain Gro
    pip install -r requirements.txt
    ```
 
-4. **Configure environment variables**
-   Copy `.env.example` to `.env` and add your Groq API key:
-   ```env
-   GROQ_API_KEY=your_groq_api_key_here
-   ```
-
-5. **Run the app**
+4. **Run the app**
    ```bash
    streamlit run streamlit_frontend.py
    ```
